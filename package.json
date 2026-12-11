@@ -1,0 +1,16 @@
+{
+  "name": "poker-ban-be-online",
+  "version": "1.0.0",
+  "description": "Phòng chơi Poker Tournament nội bộ tối đa 8 người (Real-time Socket.IO)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "socket.io": "^4.7.5"
+  }
+}
