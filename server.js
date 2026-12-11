@@ -16,7 +16,7 @@ const LEDGER_FILE = path.join(DATA_DIR, 'ledger.json');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.static(__dirname));
 
 // =========================================================================
 // PERSISTENT LEDGER (Club Roster + Tournament History)
