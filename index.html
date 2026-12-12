@@ -173,6 +173,22 @@
     @media (min-width: 640px) {
       .winner-taunt-emoji { font-size: 78px; }
     }
+
+    /* Smart flip for top-row seats so giant taunt & chat bubble NEVER clip off top edge! */
+    .seat-top .winner-taunt-badge {
+      bottom: auto;
+      top: calc(100% + 4px);
+    }
+    .seat-top .avatar-chat-bubble {
+      bottom: auto;
+      top: calc(100% + 8px);
+    }
+    .seat-top .avatar-chat-bubble::after {
+      top: auto;
+      bottom: 100%;
+      border-color: transparent transparent #fbbf24 transparent;
+    }
+
     .winner-taunt-text {
       background: linear-gradient(135deg, #fde047, #f59e0b);
       color: #0f172a;
@@ -1016,7 +1032,7 @@
 
         return `
           <div data-seat-id="${p.playerId}" style="left:${x}%; top:${y}%; transform:translate(-50%,-50%);"
-               class="seat-node pointer-events-auto absolute flex flex-col items-center w-28 sm:w-34 cursor-pointer transition-all duration-300 ${stateCls}">
+               class="seat-node ${y <= 30 ? 'seat-top' : ''} pointer-events-auto absolute flex flex-col items-center w-28 sm:w-34 cursor-pointer transition-all duration-300 ${stateCls}">
             ${isWinner && isShowdown ? `<div class="winner-taunt-badge"><span class="winner-taunt-emoji">🖕</span><span class="winner-taunt-text">Mấy Con Gà 🤣</span></div>` : ''}
             <div class="seat-card-box relative flex items-center gap-1.5 bg-slate-900/95 border ${isWinner ? 'border-amber-300 ring-2 ring-amber-400 shadow-amber-400/50' : isTurn ? 'seat-active border-amber-400' : 'border-slate-700'} rounded-2xl p-1 sm:p-1.5 pr-2 shadow-xl w-full">
               <div class="seat-avatar-wrap w-9 h-9 sm:w-11 sm:h-11 rounded-full overflow-hidden shrink-0 border-2 ${p.playerId === myProfile.playerId ? 'border-amber-400' : 'border-slate-600'}">${renderChibiSVG(p.chibi, p.mood)}</div>
