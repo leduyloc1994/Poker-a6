@@ -735,8 +735,6 @@ function resolveShowdown(room) {
     const rem = slice - share * winners.length;
     winners.forEach((w, idx) => {
       w.chips += share + (idx === 0 ? rem : 0);
-      w.mood = 'win';
-      if (!g.winnerIds.includes(w.playerId)) g.winnerIds.push(w.playerId);
     });
     if (summaries.length === 0) {
       summaries.push(`${winners.map(w => w.name).join(' & ')} thắng ${fmtChip(slice)} (${winners[0].eval.name})`);
@@ -750,6 +748,15 @@ function resolveShowdown(room) {
       contrib[p.playerId] = 0;
     }
   });
+
+  // True hand winner(s): ONLY the player(s) with the highest hand score across all showdown contenders (Main Pot winner / split-pot winners)
+  const overallBestScore = Math.max(...contenders.map(p => p.eval.score));
+  g.winnerIds = contenders
+    .filter(p => p.eval.score === overallBestScore)
+    .map(p => {
+      p.mood = 'win';
+      return p.playerId;
+    });
 
   // Identify losers who went to showdown (NOT folded players!)
   const showdownLoserIds = contenders
