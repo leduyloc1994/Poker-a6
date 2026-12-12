@@ -7,7 +7,10 @@ const { Server } = require('socket.io');
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: '*' }
+  cors: { origin: '*' },
+  pingInterval: 10000,
+  pingTimeout: 20000,
+  transports: ['websocket', 'polling']
 });
 
 const PORT = process.env.PORT || 3000;
@@ -16,7 +19,15 @@ const LEDGER_FILE = path.join(DATA_DIR, 'ledger.json');
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-app.use(express.static(__dirname));
+// Serve public/ if present, and always serve index.html whether in public/ or root
+app.use(express.static(path.join(__dirname, 'public')));
+app.get('/', (req, res) => {
+  const pubIndex = path.join(__dirname, 'public', 'index.html');
+  const rootIndex = path.join(__dirname, 'index.html');
+  if (fs.existsSync(pubIndex)) return res.sendFile(pubIndex);
+  if (fs.existsSync(rootIndex)) return res.sendFile(rootIndex);
+  res.status(404).send('Khong tim thay file index.html');
+});
 
 // =========================================================================
 // PERSISTENT LEDGER (Club Roster + Tournament History)
@@ -46,18 +57,6 @@ function saveLedger() {
   }
 }
 
-function registerClubMember(name, chibi) {
-  const cleanName = String(name || '').trim().slice(0, 18);
-  if (!cleanName) return;
-  const existing = ledger.clubMembers.find(m => m.name.toLowerCase() === cleanName.toLowerCase());
-  if (existing) {
-    if (chibi) existing.chibi = chibi;
-  } else {
-    ledger.clubMembers.push({ name: cleanName, chibi: chibi || defaultChibi() });
-  }
-  saveLedger();
-}
-
 function defaultChibi() {
   return { hair: 'short', hairColor: '#1e293b', skin: '#fde2c4', eyes: 'sparkle', acc: 'hoodie', bg: '#3b82f6' };
 }
@@ -75,6 +74,18 @@ function randomChibi(idx = 0) {
   };
 }
 
+function registerClubMember(name, chibi) {
+  const cleanName = String(name || '').trim().slice(0, 18);
+  if (!cleanName) return;
+  const existing = ledger.clubMembers.find(m => m.name.toLowerCase() === cleanName.toLowerCase());
+  if (existing) {
+    if (chibi) existing.chibi = chibi;
+  } else {
+    ledger.clubMembers.push({ name: cleanName, chibi: chibi || defaultChibi() });
+  }
+  saveLedger();
+}
+
 // =========================================================================
 // POKER ENGINE (52-Card Deck & 7-Card Hand Evaluator)
 // =========================================================================
@@ -82,16 +93,16 @@ const SUITS = ['♠', '♥', '♦', '♣'];
 const RANKS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 const RANK_LABEL = { 2:'2',3:'3',4:'4',5:'5',6:'6',7:'7',8:'8',9:'9',10:'10',11:'J',12:'Q',13:'K',14:'A' };
 const HAND_NAMES_VI = [
-  'Mậu thầu (High Card)',
-  'Một Đôi (One Pair)',
-  'Hai Đôi (Two Pair)',
-  'Sám cô (Three of a Kind)',
-  'Sảnh (Straight)',
-  'Thùng (Flush)',
-  'Cù lũ (Full House)',
-  'Tứ quý (Four of a Kind)',
-  'Thùng phá sảnh (Straight Flush)',
-  'Sảnh Chúa (Royal Flush)'
+  'Mậu thầu',
+  'Một Đôi',
+  'Hai Đôi',
+  'Sám cô',
+  'Sảnh',
+  'Thùng',
+  'Cù lũ',
+  'Tứ quý',
+  'Thùng phá sảnh',
+  'Sảnh Chúa'
 ];
 
 function createDeck() {
@@ -194,8 +205,9 @@ function fmtChip(n) {
 // =========================================================================
 // MULTIPLAYER ROOM MANAGER
 // =========================================================================
-const rooms = new Map(); // roomCode -> room object
-const TURN_TIMEOUT_MS = 35000; // 35 seconds per turn
+const rooms = new Map();
+const TURN_TIMEOUT_MS = 35000;
+const SHOWDOWN_DELAY_MS = 7000; // +4s extra delay so everyone can clearly compare cards & enjoy animations
 
 function generateRoomCode() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -208,7 +220,7 @@ function createRoom(code, hostPlayer) {
   const room = {
     code,
     hostId: hostPlayer.playerId,
-    phase: 'lobby', // lobby | playing | finished
+    phase: 'lobby',
     settings: {
       buyIn: 100000,
       startingStack: 500000,
@@ -218,7 +230,7 @@ function createRoom(code, hostPlayer) {
       handsPerLevel: 3,
       showHandHelper: true
     },
-    players: [hostPlayer], // max 8
+    players: [hostPlayer],
     chat: [],
     game: null,
     timers: { turn: null, nextStep: null }
@@ -233,16 +245,20 @@ function clearRoomTimers(room) {
   if (room.timers.nextStep) { clearTimeout(room.timers.nextStep); room.timers.nextStep = null; }
 }
 
-function getBlindForLevel(room, level) {
+function getBlindForCurrentHand(room) {
+  const g = room.game;
+  if (g && g.customBlinds) return g.customBlinds;
   const s = room.settings;
+  const level = g ? g.level : 1;
   const inc = (level - 1) * s.blindInc;
   return { sb: s.sbStart + inc, bb: s.bbStart + inc };
 }
 
-function addRoomChat(room, sender, text, isSystem = false, chibi = null) {
+function addRoomChat(room, sender, text, isSystem = false, chibi = null, senderId = null) {
   const entry = {
     id: 'c_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
     sender,
+    senderId,
     text: String(text).slice(0, 220),
     isSystem,
     chibi,
@@ -253,7 +269,6 @@ function addRoomChat(room, sender, text, isSystem = false, chibi = null) {
   io.to(room.code).emit('chat:message', entry);
 }
 
-// Build sanitized state tailored per recipient (hides other players' hole cards!)
 function buildStateForPlayer(room, viewerPlayerId) {
   const g = room.game;
   const publicPlayers = room.players.map((p, idx) => {
@@ -277,6 +292,7 @@ function buildStateForPlayer(room, viewerPlayerId) {
       finishRank: p.finishRank || null,
       lastAction: p.lastAction || '',
       mood: p.mood || 'normal',
+      showdownHandName: (g && g.street === 'showdown' && !p.folded && !p.eliminated && p.eval) ? p.eval.name : '',
       cards: showCards ? (p.cards || []) : (p.cards && p.cards.length === 2 ? [{ hidden: true }, { hidden: true }] : [])
     };
   });
@@ -286,6 +302,8 @@ function buildStateForPlayer(room, viewerPlayerId) {
   if (g && viewer && viewer.cards && viewer.cards.length === 2 && !viewer.eliminated && room.settings.showHandHelper) {
     heroHandName = evaluateBestHand([...viewer.cards, ...g.community]).name;
   }
+
+  const aliveCount = room.players.filter(p => !p.eliminated).length;
 
   return {
     code: room.code,
@@ -298,7 +316,9 @@ function buildStateForPlayer(room, viewerPlayerId) {
     game: g ? {
       handNum: g.handNum,
       level: g.level,
-      blinds: getBlindForLevel(room, g.level),
+      blinds: getBlindForCurrentHand(room),
+      pendingBlindOverride: g.pendingBlindOverride || null,
+      aliveCount,
       dealerIdx: g.dealerIdx,
       pot: g.pot,
       community: g.community,
@@ -308,6 +328,7 @@ function buildStateForPlayer(room, viewerPlayerId) {
       turnIdx: g.turnIdx,
       turnDeadline: g.turnDeadline || null,
       winnerIds: g.winnerIds,
+      showdownLoserIds: g.showdownLoserIds || [],
       statusText: g.statusText,
       heroHandName,
       lastMatchResult: g.lastMatchResult || null
@@ -324,7 +345,7 @@ function broadcastRoomState(room) {
 }
 
 // =========================================================================
-// TOURNAMENT GAMEPLAY LOOP (SERVER-AUTHORITATIVE)
+// TOURNAMENT GAMEPLAY LOOP
 // =========================================================================
 function alivePlayers(room) {
   return room.players.filter(p => !p.eliminated);
@@ -353,7 +374,6 @@ function startTournament(room) {
   clearRoomTimers(room);
   if (room.players.length < 2) return;
 
-  // Register everyone in club roster
   room.players.forEach(p => {
     registerClubMember(p.name, p.chibi);
     p.chips = room.settings.startingStack;
@@ -367,12 +387,15 @@ function startTournament(room) {
     p.actedThisStreet = false;
     p.lastAction = '';
     p.mood = 'normal';
+    p.eval = null;
   });
 
   room.phase = 'playing';
   room.game = {
     handNum: 0,
     level: 1,
+    customBlinds: null,
+    pendingBlindOverride: null,
     dealerIdx: -1,
     deck: [],
     community: [],
@@ -384,6 +407,7 @@ function startTournament(room) {
     turnDeadline: null,
     eliminatedOrder: [],
     winnerIds: [],
+    showdownLoserIds: [],
     statusText: 'Chuẩn bị chia bài...',
     lastMatchResult: null
   };
@@ -425,14 +449,28 @@ function startNextHand(room) {
 
   const g = room.game;
   g.handNum += 1;
-  const newLevel = Math.floor((g.handNum - 1) / room.settings.handsPerLevel) + 1;
-  if (newLevel > g.level) {
-    g.level = newLevel;
-    const b = getBlindForLevel(room, g.level);
-    addRoomChat(room, 'Hệ thống', `⬆️ Tăng Blind Vòng ${g.level}: ${fmtChip(b.sb)} / ${fmtChip(b.bb)}!`, true);
+
+  // Apply Host's heads-up custom blind override if queued for this hand
+  if (g.pendingBlindOverride) {
+    g.customBlinds = { ...g.pendingBlindOverride };
+    g.pendingBlindOverride = null;
+    addRoomChat(room, 'Hệ thống', `⚡ Áp dụng mức Blind Host chỉnh: ${fmtChip(g.customBlinds.sb)} / ${fmtChip(g.customBlinds.bb)}!`, true);
+  } else {
+    const newLevel = Math.floor((g.handNum - 1) / room.settings.handsPerLevel) + 1;
+    if (newLevel > g.level) {
+      g.level = newLevel;
+      if (g.customBlinds) {
+        g.customBlinds = {
+          sb: g.customBlinds.sb + room.settings.blindInc,
+          bb: g.customBlinds.bb + room.settings.blindInc
+        };
+      }
+      const b = getBlindForCurrentHand(room);
+      addRoomChat(room, 'Hệ thống', `⬆️ Tăng Blind Vòng ${g.level}: ${fmtChip(b.sb)} / ${fmtChip(b.bb)}!`, true);
+    }
   }
 
-  const blinds = getBlindForLevel(room, g.level);
+  const blinds = getBlindForCurrentHand(room);
   g.deck = createDeck();
   g.community = [];
   g.pot = 0;
@@ -440,6 +478,7 @@ function startNextHand(room) {
   g.currentBet = blinds.bb;
   g.minRaise = blinds.bb;
   g.winnerIds = [];
+  g.showdownLoserIds = [];
   g.turnDeadline = null;
 
   room.players.forEach(p => {
@@ -451,6 +490,7 @@ function startNextHand(room) {
     p.actedThisStreet = false;
     p.lastAction = '';
     p.mood = 'normal';
+    p.eval = null;
   });
 
   g.dealerIdx = nextAliveIdx(room, g.dealerIdx);
@@ -488,7 +528,7 @@ function scheduleTurn(room) {
     g.turnIdx = -1;
     g.turnDeadline = null;
     broadcastRoomState(room);
-    room.timers.nextStep = setTimeout(() => advanceStreet(room), 750);
+    room.timers.nextStep = setTimeout(() => advanceStreet(room), 800);
     return;
   }
 
@@ -505,7 +545,6 @@ function scheduleTurn(room) {
     g.turnDeadline = Date.now() + TURN_TIMEOUT_MS;
     broadcastRoomState(room);
     room.timers.turn = setTimeout(() => {
-      // Auto check if possible, otherwise fold on timeout
       const toCall = Math.max(0, g.currentBet - current.bet);
       addRoomChat(room, 'Hệ thống', `⏰ ${current.name} hết giờ — tự động ${toCall === 0 ? 'Xem' : 'Bỏ bài'}.`, true);
       applyPlayerAction(room, current, toCall === 0 ? 'check' : 'fold', 0);
@@ -549,7 +588,6 @@ function applyPlayerAction(room, player, action, raiseTo = 0) {
     if (!player.allIn) player.lastAction = `Tố ${fmtChip(player.bet)}`;
     io.to(room.code).emit('sfx', 'chip');
   } else {
-    // Fallback check/call
     if (toCall === 0) {
       player.actedThisStreet = true;
       player.lastAction = 'Xem';
@@ -568,7 +606,7 @@ function runBotAction(room, bot) {
   if (!room.game || room.phase !== 'playing') return;
   const g = room.game;
   const toCall = Math.max(0, g.currentBet - bot.bet);
-  const blinds = getBlindForLevel(room, g.level);
+  const blinds = getBlindForCurrentHand(room);
   const evalRes = evaluateBestHand([...bot.cards, ...g.community]);
 
   let strength = 0.25;
@@ -614,7 +652,7 @@ function advanceStreet(room) {
     if (!p.folded && !p.eliminated && !p.allIn) p.lastAction = '';
   });
   g.currentBet = 0;
-  g.minRaise = getBlindForLevel(room, g.level).bb;
+  g.minRaise = getBlindForCurrentHand(room).bb;
 
   if (g.street === 'preflop') {
     g.street = 'flop';
@@ -641,7 +679,7 @@ function advanceStreet(room) {
   if (activeNotAllIn.length <= 1) {
     g.turnIdx = -1;
     broadcastRoomState(room);
-    room.timers.nextStep = setTimeout(() => advanceStreet(room), 1100);
+    room.timers.nextStep = setTimeout(() => advanceStreet(room), 1150);
   } else {
     scheduleTurn(room);
   }
@@ -652,12 +690,13 @@ function resolveSingleWinner(room, winner) {
   winner.chips += g.pot;
   winner.mood = 'win';
   g.winnerIds = [winner.playerId];
+  g.showdownLoserIds = [];
   g.turnIdx = -1;
   g.turnDeadline = null;
   g.statusText = `🎉 ${winner.name} ăn pot ${fmtChip(g.pot)} (đối thủ bỏ bài)!`;
   io.to(room.code).emit('sfx', 'chip');
   broadcastRoomState(room);
-  room.timers.nextStep = setTimeout(() => checkEliminations(room), 1900);
+  room.timers.nextStep = setTimeout(() => checkEliminations(room), 2600);
 }
 
 function resolveShowdown(room) {
@@ -712,10 +751,27 @@ function resolveShowdown(room) {
     }
   });
 
+  // Identify losers who went to showdown (NOT folded players!)
+  const showdownLoserIds = contenders
+    .filter(p => !g.winnerIds.includes(p.playerId))
+    .map(p => p.playerId);
+  g.showdownLoserIds = showdownLoserIds;
+
   g.statusText = `🏆 ${summaries[0] || 'Showdown kết thúc'}`;
   io.to(room.code).emit('sfx', 'chip');
   broadcastRoomState(room);
-  room.timers.nextStep = setTimeout(() => checkEliminations(room), 3000);
+
+  // Trigger fun showdown celebration: winner throws 💩 at showdown losers + shows 🖕 badge
+  if (g.winnerIds.length > 0) {
+    setTimeout(() => {
+      io.to(room.code).emit('showdown:celebrate', {
+        winnerIds: g.winnerIds,
+        loserIds: showdownLoserIds
+      });
+    }, 650);
+  }
+
+  room.timers.nextStep = setTimeout(() => checkEliminations(room), SHOWDOWN_DELAY_MS);
 }
 
 function checkEliminations(room) {
@@ -736,7 +792,12 @@ function checkEliminations(room) {
     });
   }
 
-  if (alivePlayers(room).length <= 1) {
+  const remaining = alivePlayers(room);
+  if (remaining.length === 2 && newlyOut.length > 0) {
+    addRoomChat(room, 'Hệ thống', `🔥 Chung kết 2 người! Host có thể bấm "⚡ Chỉnh Blind ván sau" để đẩy nhanh tốc độ.`, true);
+  }
+
+  if (remaining.length <= 1) {
     finishTournament(room);
   } else {
     startNextHand(room);
@@ -755,7 +816,6 @@ function finishTournament(room) {
   const B = room.settings.buyIn;
   const results = {};
 
-  // Include all club members so absent friends are logged as 0đ
   const participantNames = new Set(room.players.map(p => p.name.toLowerCase()));
   ledger.clubMembers.forEach(m => {
     if (!participantNames.has(m.name.toLowerCase())) {
@@ -831,7 +891,7 @@ io.on('connection', socket => {
     if (cb) cb({ ok: true, code, playerId: pid });
   });
 
-  socket.on('room:join', ({ code, playerId, name, chibi }, cb) => {
+  socket.on('room:join', ({ code, playerId, name, chibi, silent }, cb) => {
     const cleanCode = String(code || '').trim().toUpperCase();
     const room = rooms.get(cleanCode);
     if (!room) return cb && cb({ ok: false, error: `Không tìm thấy phòng "${cleanCode}". Kiểm tra lại mã phòng!` });
@@ -840,7 +900,7 @@ io.on('connection', socket => {
     const existing = room.players.find(p => p.playerId === pid);
 
     if (existing) {
-      // Seamless reconnect!
+      const wasDisconnected = !existing.connected;
       existing.socketId = socket.id;
       existing.connected = true;
       if (name && room.phase === 'lobby') existing.name = String(name).trim().slice(0, 16) || existing.name;
@@ -848,7 +908,9 @@ io.on('connection', socket => {
       currentRoomCode = cleanCode;
       currentPlayerId = pid;
       socket.join(cleanCode);
-      addRoomChat(room, 'Hệ thống', `🔄 ${existing.name} đã kết nối lại bàn.`, true);
+      if (wasDisconnected && !silent) {
+        addRoomChat(room, 'Hệ thống', `🔄 ${existing.name} đã kết nối lại bàn.`, true);
+      }
       broadcastRoomState(room);
       return cb && cb({ ok: true, code: cleanCode, playerId: pid, reconnected: true });
     }
@@ -881,15 +943,20 @@ io.on('connection', socket => {
     if (cb) cb({ ok: true, code: cleanCode, playerId: pid });
   });
 
-  socket.on('player:updateProfile', ({ name, chibi }) => {
-    const room = rooms.get(currentRoomCode);
-    if (!room) return;
-    const p = room.players.find(x => x.playerId === currentPlayerId);
-    if (!p) return;
-    if (name) p.name = String(name).trim().slice(0, 16) || p.name;
-    if (chibi) p.chibi = chibi;
-    registerClubMember(p.name, p.chibi);
-    broadcastRoomState(room);
+  // Instant state re-sync for mobile clients waking up from background
+  socket.on('room:sync', ({ code, playerId }) => {
+    const cleanCode = String(code || currentRoomCode || '').trim().toUpperCase();
+    const pid = playerId || currentPlayerId;
+    const room = rooms.get(cleanCode);
+    if (!room || !pid) return;
+    const existing = room.players.find(p => p.playerId === pid);
+    if (!existing) return;
+    existing.socketId = socket.id;
+    existing.connected = true;
+    currentRoomCode = cleanCode;
+    currentPlayerId = pid;
+    socket.join(cleanCode);
+    io.to(socket.id).emit('room:state', buildStateForPlayer(room, pid));
   });
 
   socket.on('player:toggleReady', () => {
@@ -914,6 +981,26 @@ io.on('connection', socket => {
       showHandHelper: !!newSettings.showHandHelper
     };
     broadcastRoomState(room);
+  });
+
+  // Host override Small/Big Blind for the next hand when only 2 players remain (Heads-up)
+  socket.on('game:setNextBlinds', ({ sb, bb }, cb) => {
+    const room = rooms.get(currentRoomCode);
+    if (!room || !room.game || room.phase !== 'playing') {
+      return cb && cb({ ok: false, error: 'Chưa có ván đấu đang diễn ra.' });
+    }
+    if (room.hostId !== currentPlayerId) {
+      return cb && cb({ ok: false, error: 'Chỉ Host mới được chỉnh Blind!' });
+    }
+    if (alivePlayers(room).length !== 2) {
+      return cb && cb({ ok: false, error: 'Tính năng này chỉ bật khi bàn còn 2 người cuối!' });
+    }
+    const cleanSb = Math.max(100, Math.round(Number(sb) || 0));
+    const cleanBb = Math.max(cleanSb, Math.round(Number(bb) || cleanSb * 2));
+    room.game.pendingBlindOverride = { sb: cleanSb, bb: cleanBb };
+    addRoomChat(room, 'Hệ thống', `⚡ Host đã đặt Blind ván tiếp theo: ${fmtChip(cleanSb)} / ${fmtChip(cleanBb)}!`, true);
+    broadcastRoomState(room);
+    if (cb) cb({ ok: true });
   });
 
   socket.on('room:addBot', () => {
@@ -979,7 +1066,7 @@ io.on('connection', socket => {
     if (!room || !text || !String(text).trim()) return;
     const player = room.players.find(p => p.playerId === currentPlayerId);
     if (!player) return;
-    addRoomChat(room, player.name, String(text).trim(), false, player.chibi);
+    addRoomChat(room, player.name, String(text).trim(), false, player.chibi, player.playerId);
   });
 
   socket.on('emoji:throw', ({ targetPlayerId, emoji }) => {
@@ -1015,12 +1102,11 @@ io.on('connection', socket => {
     const room = rooms.get(currentRoomCode);
     if (!room) return;
     const p = room.players.find(x => x.playerId === currentPlayerId);
-    if (p) {
+    if (p && p.socketId === socket.id) {
       p.connected = false;
       p.socketId = null;
       broadcastRoomState(room);
     }
-    // Cleanup empty rooms after 30 minutes
     const anyHumanConnected = room.players.some(x => !x.isBot && x.connected);
     if (!anyHumanConnected) {
       setTimeout(() => {
